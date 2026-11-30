@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 oc-util = { path = "../oc-util" }
 oc-schema = { path = "../oc-schema" }
+oc-bun-fetch = { path = "../oc-bun-fetch" }
 tokio.workspace = true
 tokio-util.workspace = true
 reqwest.workspace = true

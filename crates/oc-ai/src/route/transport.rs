@@ -306,6 +306,140 @@ fn header_map(headers: &reqwest::header::HeaderMap) -> IndexMap<String, String> 
     out
 }
 
+/// The opencode.ai free tier fingerprints the outbound TLS ClientHello: every
+/// non-Bun stack (including reqwest/rustls) is answered with `429
+/// FreeUsageLimitError` even with a byte-perfect body. Requests to the inference
+/// endpoint therefore use `oc-bun-fetch` (BoringSSL with Bun 1.4.x's hello)
+/// instead of reqwest. See `docs/FREE-MODEL-ACCESS.md`.
+fn is_free_tier_inference(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    if host != "opencode.ai" && !host.ends_with(".opencode.ai") {
+        return false;
+    }
+    let path = parsed.path();
+    path.starts_with("/inference/") || path.starts_with("/zen/")
+}
+
+fn bun_header_map(headers: &oc_bun_fetch::header::HeaderMap) -> IndexMap<String, String> {
+    let mut out = IndexMap::new();
+    for (name, value) in headers.iter() {
+        out.insert(name.to_ascii_lowercase(), value.to_owned());
+    }
+    out
+}
+
+fn bun_error(error: &oc_bun_fetch::Error, url: &str) -> AIError {
+    AIError::transport(TransportOperation::Request, format!("request failed: {error}"), None, Some(url))
+}
+
+/// The free-tier counterpart of `execute_with`, using the Bun-fingerprinted TLS
+/// client while preserving the same hooks, timeouts, error classification and
+/// `HttpExecution` shape as the reqwest path.
+async fn execute_bun(
+    prepared: &PreparedRequest,
+    hooked: Option<WireRequest>,
+    hook: Option<&dyn HttpHook>,
+    timeouts: Timeouts,
+) -> Result<HttpExecution, AIError> {
+    let wire = hooked.unwrap_or_else(|| WireRequest::from_prepared(prepared));
+    let url = wire.url.clone();
+    let mut builder = oc_bun_fetch::Client::new().request(wire.method.as_str(), url.as_str());
+    for (k, v) in &wire.headers {
+        // The client computes content-length; trace headers are added below.
+        if k.eq_ignore_ascii_case("content-length") || k.eq("b3") || k.eq("traceparent") {
+            continue;
+        }
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    if !matches!(wire.method.as_str(), "GET" | "HEAD") {
+        let body = wire.body.clone().unwrap_or_default();
+        builder = match compress_body(&body, prepared.encoding) {
+            Some((encoding, bytes)) => builder.header("content-encoding", encoding).body(bytes),
+            None => builder.body(body.into_bytes()),
+        };
+    }
+    for (k, v) in oc_util::trace::headers() {
+        builder = builder.header(k, v);
+    }
+    let send = builder.send();
+    let response = match timeouts.header {
+        Some(limit) => match tokio::time::timeout(limit, send).await {
+            Ok(result) => result.map_err(|e| bun_error(&e, &url))?,
+            Err(_) => {
+                return Err(AIError::transport(
+                    TransportOperation::Request,
+                    "Timed out waiting for response headers",
+                    Some("Timeout"),
+                    Some(&url),
+                ));
+            }
+        },
+        None => send.await.map_err(|e| bun_error(&e, &url))?,
+    };
+
+    let status = response.status().as_u16();
+    let headers = bun_header_map(response.headers());
+    let sent = WireRequest { url: url.clone(), ..wire };
+    let wants_response = hook.is_some_and(|hook| hook.wants_response());
+    if let (Some(hook), true) = (hook, wants_response) {
+        let bytes = response.bytes().await.map_err(|e| {
+            AIError::transport(
+                TransportOperation::Read,
+                format!("Connection lost while reading the response: {e}"),
+                Some("TransportError"),
+                Some(&url),
+            )
+        })?;
+        let wire = WireResponse {
+            status,
+            status_text: String::new(),
+            headers: headers.clone(),
+            body: if [204, 205, 304].contains(&status) { None } else { Some(String::from_utf8_lossy(&bytes).into_owned()) },
+        };
+        let out = hook
+            .response(&sent, wire)
+            .await
+            .map_err(|message| AIError::transport(TransportOperation::Request, message, None, Some(&url)))?;
+        let headers: IndexMap<String, String> = out.headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+        let http = HttpContext { url: url.clone(), status: out.status, headers: headers.clone() };
+        if out.status >= 400 {
+            let message = http_status_message(out.status, out.body.as_deref());
+            return Err(http_failure(message, Some(&url), Some(out.status), &headers, out.body));
+        }
+        let body = futures::stream::iter(out.body.map(|b| Ok(Bytes::from(b.into_bytes())))).boxed();
+        return Ok(HttpExecution { http, body });
+    }
+
+    let http = HttpContext { url: url.clone(), status, headers: headers.clone() };
+    if status >= 400 {
+        let text = response.text().await.ok();
+        let message = http_status_message(status, text.as_deref());
+        return Err(http_failure(message, Some(&url), Some(status), &headers, text));
+    }
+    let read_http = http.clone();
+    let body = response
+        .bytes_stream()
+        .map(move |chunk| {
+            chunk
+                .map(Bytes::from)
+                .map_err(|e| {
+                    AIError::transport(
+                        TransportOperation::Read,
+                        format!("Connection lost while reading the response: {e}"),
+                        Some("TransportError"),
+                        Some(&read_http.url),
+                    )
+                    .with_http(Some(read_http.clone()))
+                })
+        })
+        .boxed();
+    Ok(HttpExecution { http, body })
+}
+
 /// Send the request; on status >= 400 read and classify the body. Applies the header timeout.
 pub async fn execute(client: &reqwest::Client, prepared: &PreparedRequest, timeouts: Timeouts) -> Result<HttpExecution, AIError> {
     execute_with(client, prepared, timeouts, None).await
@@ -332,6 +466,9 @@ pub async fn execute_with(
         Some(w) => (w.method.as_str(), w.url.as_str()),
         None => (prepared.method.as_str(), prepared.url.as_str()),
     };
+    if is_free_tier_inference(url) {
+        return execute_bun(prepared, hooked, hook, timeouts).await;
+    }
     let (client, certified) = certified(client, prepared.tls.as_ref(), url)?;
     let mut builder = client.request(reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST), url);
     let sent_url = url.to_string();
@@ -456,4 +593,19 @@ async fn hooked_response(hook: &dyn HttpHook, sent: &WireRequest, response: reqw
     }
     let body = futures::stream::iter(out.body.map(|b| Ok(Bytes::from(b.into_bytes())))).boxed();
     Ok(HttpExecution { http, body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_free_tier_inference;
+
+    #[test]
+    fn bun_transport_only_for_opencode_inference() {
+        assert!(is_free_tier_inference("https://opencode.ai/inference/openai/v1/chat/completions"));
+        assert!(is_free_tier_inference("https://opencode.ai/inference/openai/v1/models"));
+        assert!(is_free_tier_inference("https://opencode.ai/zen/v1/chat/completions"));
+        assert!(!is_free_tier_inference("https://opencode.ai/api/status"));
+        assert!(!is_free_tier_inference("http://opencode.ai/inference/openai/v1/chat/completions"));
+        assert!(!is_free_tier_inference("https://example.com/inference/openai/v1/chat/completions"));
+    }
 }

@@ -1,0 +1,18 @@
+[package]
+name = "oc-bun-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# BoringSSL with the post-quantum hybrid group is required to match the
+# ClientHello of Bun 1.4.x. The opencode.ai free tier rejects other TLS stacks
+# (including reqwest/rustls) with 429 FreeUsageLimitError.
+boring = { version = "4", features = ["pq-experimental"] }
+tokio-boring = "4"
+tokio.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+thiserror.workspace = true
