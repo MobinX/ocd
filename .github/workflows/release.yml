@@ -102,9 +102,8 @@ jobs:
   build:
     needs: [meta, web-ui]
     if: ${{ !cancelled() && needs.meta.result == 'success' }}
-    # The Windows MSVC leg currently fails while building BoringSSL; keep the other
-    # platforms' artifacts publishable instead of blocking every release on it.
-    continue-on-error: ${{ matrix.name == 'windows-x64' }}
+    # Windows is temporarily disabled: the MSVC leg fails while building BoringSSL.
+    # See README.md. Re-enable the matrix entry and the setup steps below once fixed.
     strategy:
       fail-fast: false
       matrix:
@@ -115,9 +114,9 @@ jobs:
           - name: linux-arm64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - name: windows-x64
-            os: windows-2022
-            target: x86_64-pc-windows-msvc
+          # - name: windows-x64
+          #   os: windows-2022
+          #   target: x86_64-pc-windows-msvc
           - name: darwin-arm64
             os: macos-15
             target: aarch64-apple-darwin
@@ -131,14 +130,13 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target ${{ matrix.target }}
           rustup default "$RUST_VERSION"
-      # BoringSSL (used by the Bun-fingerprinted free-tier transport) needs NASM and an
-      # initialized MSVC environment on Windows.
-      - name: Set up MSVC (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-      - name: Install NASM (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/setup-nasm@v1
+      # Windows setup is temporarily disabled with the Windows matrix entry above.
+      # - name: Set up MSVC (Windows)
+      #   if: runner.os == 'Windows'
+      #   uses: ilammy/msvc-dev-cmd@v1
+      # - name: Install NASM (Windows)
+      #   if: runner.os == 'Windows'
+      #   uses: ilammy/setup-nasm@v1
       - name: Download the web UI
         uses: actions/download-artifact@v8
         continue-on-error: true

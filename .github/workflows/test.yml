@@ -29,7 +29,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022, ubuntu-22.04-arm]
+        # windows-2022 is temporarily disabled: BoringSSL fails to build there (see README.md).
+        os: [macos-15, ubuntu-22.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     steps:

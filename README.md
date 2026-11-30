@@ -29,7 +29,12 @@ already installed, it also restarts the background service.
 |---|---|
 | Linux x86_64 and ARM64 | glibc 2.17 or newer: RHEL/CentOS 7+, Ubuntu 14.04+, Debian 8+ (not Alpine/musl) |
 | macOS | Apple silicon |
-| Windows x86_64 | Download the `.zip` from [Releases](https://github.com/sphinxid/ocd/releases) |
+| Windows x86_64 | ⚠️ Temporarily unavailable — no release binary is published (see below) |
+
+> **Windows is temporarily unavailable.** The Windows CI build currently fails while compiling
+> BoringSSL, which the free-model TLS transport depends on. No Windows release asset is published
+> until that is fixed; Linux and macOS releases continue normally. The installer will therefore not
+> find a Windows binary for the latest tags.
 
 Installer options, manual installs and upgrading: **[docs/INSTALL.md](docs/INSTALL.md)**.
 
