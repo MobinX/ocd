@@ -102,6 +102,9 @@ jobs:
   build:
     needs: [meta, web-ui]
     if: ${{ !cancelled() && needs.meta.result == 'success' }}
+    # The Windows MSVC leg currently fails while building BoringSSL; keep the other
+    # platforms' artifacts publishable instead of blocking every release on it.
+    continue-on-error: ${{ matrix.name == 'windows-x64' }}
     strategy:
       fail-fast: false
       matrix:
