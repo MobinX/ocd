@@ -975,6 +975,10 @@ fn bundled_snapshot_normalizes() {
     // The 2.4.1 snapshot normalizes to what upstream's `decodeSnapshot` gives (checked with the 2.4.1 source).
     assert_eq!(data.len(), 326);
     assert_eq!(data.iter().map(|s| s.models.len()).sum::<usize>(), 10039);
+    // The streaming, per-provider decoder must produce exactly the same snapshots as decoding
+    // the whole catalog at once.
+    let decoded = decode_snapshot(oc_ai::catalog::models_dev::SNAPSHOT).unwrap();
+    assert_eq!(data.as_slice(), decoded.as_slice());
     assert!(data.iter().all(|s| s.info.id != "openai-codex" && s.info.id != "openai-chatgpt"));
     let codex = Snapshot::subscription(&data, "openai-codex").unwrap();
     assert_eq!(codex.len(), 21);

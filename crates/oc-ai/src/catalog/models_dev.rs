@@ -15,9 +15,11 @@ use crate::json::Object;
 use crate::types::{Compatibility, FreeformFormat};
 use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
-use serde_json::{json, Value};
+use serde::de::{MapAccess, Visitor};
+use serde_json::{json, Deserializer, Value};
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 /// Default catalog source.
@@ -1110,13 +1112,51 @@ pub fn filter_snapshots(data: &[Snapshot]) -> Vec<Snapshot> {
         .collect()
 }
 
-static BUNDLED: OnceLock<Arc<Vec<Snapshot>>> = OnceLock::new();
-
-/// The bundled snapshot, decoded and normalized once per process.
+/// Decode one provider entry at a time from the bundled JSON object. This keeps the peak
+/// allocation to a single provider instead of a whole `serde_json::Value` tree plus every
+/// normalized snapshot at once, and nothing is cached: the result is dropped by the caller
+/// once it has built its catalog.
 pub fn bundled() -> Arc<Vec<Snapshot>> {
-    BUNDLED
-        .get_or_init(|| Arc::new(decode_catalog(SNAPSHOT).map(|c| normalize(&c)).unwrap_or_default()))
-        .clone()
+    Arc::new(decode_bundled().unwrap_or_default())
+}
+
+fn decode_bundled() -> Result<Vec<Snapshot>, String> {
+    struct BundledVisitor;
+
+    impl<'de> Visitor<'de> for BundledVisitor {
+        type Value = Vec<Snapshot>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a models.dev catalog object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut snapshots = Vec::new();
+            let mut subscriptions: IndexMap<String, Vec<String>> = IndexMap::new();
+            while let Some((id, value)) = map.next_entry::<String, Value>()? {
+                if OPENAI_SUBSCRIPTIONS.contains(&id.as_str()) {
+                    if let Some(ids) = subscription_ids(&value) {
+                        subscriptions.insert(id, ids);
+                    }
+                    continue;
+                }
+                let mut catalog = Object::new();
+                catalog.insert(id, value);
+                if let Some(mut snapshot) = normalize(&catalog).into_iter().next() {
+                    // `normalize` derives these from the hidden subscription providers; those
+                    // were read above but are not emitted as snapshots of their own.
+                    if snapshot.info.id == "openai" && !subscriptions.is_empty() {
+                        snapshot.subscriptions = Some(subscriptions.clone());
+                    }
+                    snapshots.push(snapshot);
+                }
+            }
+            Ok(snapshots)
+        }
+    }
+
+    let mut de = Deserializer::from_str(SNAPSHOT);
+    serde::Deserializer::deserialize_map(&mut de, BundledVisitor).map_err(|e| e.to_string())
 }
 
 /// Runs catalog decoding or normalizing on the blocking pool. The catalog is megabytes of JSON: on a runtime
@@ -1322,7 +1362,9 @@ pub struct ModelsDev {
     http: Arc<dyn HttpGet>,
     key: String,
     meta_key: String,
-    memo: parking_lot::Mutex<Option<Arc<Vec<Snapshot>>>>,
+    /// A weak memo: the catalog lives only while a caller still holds it, so an idle server does
+    /// not keep every provider's models resident.
+    memo: parking_lot::Mutex<Option<Weak<Vec<Snapshot>>>>,
     /// Bumped (under `memo`) by every [`ModelsDev::invalidate`], so a read that began before one is not memoized.
     generation: std::sync::atomic::AtomicU64,
     populating: tokio::sync::Mutex<()>,
@@ -1517,23 +1559,29 @@ impl ModelsDev {
     pub async fn get(&self) -> Result<Arc<Vec<Snapshot>>, ModelsDevError> {
         self.start().await;
         self.start_pending_refresh();
-        if let Some(value) = self.memo.lock().clone() {
+        if let Some(value) = self.memo.lock().as_ref().and_then(Weak::upgrade) {
             return Ok(value);
         }
         let _flight = self.populating.lock().await;
         loop {
-            if let Some(value) = self.memo.lock().clone() {
+            if let Some(value) = self.memo.lock().as_ref().and_then(Weak::upgrade) {
                 return Ok(value);
             }
             let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
             let value = Arc::new(self.populate().await?);
             let mut memo = self.memo.lock();
             if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
-                *memo = Some(value.clone());
+                *memo = Some(Arc::downgrade(&value));
                 return Ok(value);
             }
             // A refresh replaced the catalog while this read decoded the previous one: read it again.
         }
+    }
+
+    /// Revision of the catalog data; used by catalog builders to tell whether the models they
+    /// were built from are still current without retaining those models.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Drop the memoized catalog.

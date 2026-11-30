@@ -267,10 +267,11 @@ struct LocationIntegrations {
     integrations: Arc<Integrations>,
     /// The provider plugins' OAuth implementations are registered once per instance.
     oauth: std::sync::Once,
-    /// The last built catalog and the fingerprint of its inputs (upstream keeps the `Provider` and
-    /// `Model` states and rebuilds them only when they are invalidated).
-    /// The models.dev data it was built from is held so its identity cannot be reused.
-    catalog: parking_lot::Mutex<Option<(u64, Arc<Vec<catalog::models_dev::Snapshot>>, Catalog)>>,
+    /// The last built catalog, the fingerprint of its inputs and the models.dev generation it was
+    /// built from (upstream keeps the `Provider` and `Model` states and rebuilds them only when they
+    /// are invalidated). The models themselves are not retained: they are reloaded only when a
+    /// catalog needs building, then released after the build.
+    catalog: parking_lot::Mutex<Option<(u64, u64, Catalog)>>,
     /// Serializes catalog builds of the location: concurrent requests wait for the build in flight
     /// and reuse its result instead of building their own copy.
     building: tokio::sync::Mutex<()>,
@@ -836,14 +837,14 @@ impl Models {
         };
         let copilot_revision = |host: &Arc<crate::plugins::Plugins>| if copilot { host.copilot.revision() } else { 0 };
         let current = finish(host.as_ref().map(copilot_revision).unwrap_or(0));
-        if let Some((built, data, catalog)) = &*state.catalog.lock()
+        if let Some((built, generation, catalog)) = &*state.catalog.lock()
             && *built == current
-            && Arc::ptr_eq(data, &snapshots)
+            && *generation == self.models_dev.generation()
         {
             return Ok(catalog.clone());
         }
         let store = |revision: u64, catalog: Catalog| {
-            *state.catalog.lock() = Some((finish(revision), snapshots.clone(), catalog.clone()));
+            *state.catalog.lock() = Some((finish(revision), self.models_dev.generation(), catalog.clone()));
             state.builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             release_freed_memory();
             Ok(catalog)
