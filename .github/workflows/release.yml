@@ -128,6 +128,14 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --target ${{ matrix.target }}
           rustup default "$RUST_VERSION"
+      # BoringSSL (used by the Bun-fingerprinted free-tier transport) needs NASM and an
+      # initialized MSVC environment on Windows.
+      - name: Set up MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
       - name: Download the web UI
         uses: actions/download-artifact@v8
         continue-on-error: true
