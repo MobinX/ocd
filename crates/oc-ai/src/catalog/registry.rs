@@ -261,7 +261,9 @@ pub struct Catalog {
 struct CatalogData {
     records: IndexMap<String, ProviderRecord>,
     available: Vec<String>,
-    by_provider: IndexMap<String, IndexMap<String, ModelInfo>>,
+    /// Provider → model id → index into `all`. The effective models themselves are stored once,
+    /// in `all`; this index keeps the definition order of `ModelEditor`'s input.
+    by_provider: IndexMap<String, IndexMap<String, usize>>,
     all: Vec<ModelInfo>,
     /// Indexes into `all` of the enabled models, in `Model.available` order.
     enabled: Vec<usize>,
@@ -287,36 +289,48 @@ fn materialize(
     models: IndexMap<String, IndexMap<String, ModelInfo>>,
     default_model: Option<(String, String)>,
 ) -> Catalog {
-    let mut by_provider: IndexMap<String, IndexMap<String, ModelInfo>> = models
-        .into_iter()
-        .map(|(pid, models)| {
-            let provider = records.get(&pid).map(|r| &r.provider);
-            let merged = models.into_iter().map(|(mid, m)| (mid, effective_model(&m, provider))).collect();
-            (pid, merged)
-        })
+    let free_disabled = super::plugins::free_models_disabled();
+    // Keep the editor's provider/model order for `provider_models`; `all` is sorted by release
+    // date, so the index is rebuilt from the original order after sorting.
+    let order: Vec<(String, Vec<String>)> = models
+        .iter()
+        .map(|(pid, models)| (pid.clone(), models.keys().cloned().collect()))
         .collect();
-    if super::plugins::free_models_disabled() {
-        for pid in ["opencode", "opencode-go"] {
-            if let Some(models) = by_provider.get_mut(pid) {
-                models.retain(|_, m| !is_free(m));
+    let mut chat: Vec<(String, String, ModelInfo)> = Vec::new();
+    let mut other: IndexMap<String, Vec<ModelInfo>> = IndexMap::new();
+    for (pid, models) in models {
+        let provider = records.get(&pid).map(|r| &r.provider);
+        let hide_free = free_disabled && (pid == "opencode" || pid == "opencode-go");
+        for (mid, m) in models {
+            let model = effective_model(&m, provider);
+            if hide_free && is_free(&model) {
+                continue;
+            }
+            let kind = model.kind.as_deref().unwrap_or("chat").to_string();
+            if kind == "chat" {
+                chat.push((pid.clone(), mid, model));
+            } else if model.enabled {
+                other.entry(kind).or_default().push(model);
             }
         }
     }
-    let mut other: IndexMap<String, Vec<ModelInfo>> = IndexMap::new();
-    for models in by_provider.values_mut() {
-        models.retain(|_, model| {
-            let kind = model.kind.as_deref().unwrap_or("chat");
-            if kind == "chat" {
-                return true;
-            }
-            if model.enabled {
-                other.entry(kind.to_string()).or_default().push(model.clone());
-            }
-            false
-        });
+    chat.sort_by(|a, b| b.2.time.released.partial_cmp(&a.2.time.released).unwrap_or(std::cmp::Ordering::Equal));
+    let mut index: HashMap<(String, String), usize> = HashMap::with_capacity(chat.len());
+    let mut all: Vec<ModelInfo> = Vec::with_capacity(chat.len());
+    for (pid, mid, model) in chat {
+        index.insert((pid, mid), all.len());
+        all.push(model);
     }
-    let mut all: Vec<ModelInfo> = by_provider.values().flat_map(|m| m.values().cloned()).collect();
-    all.sort_by(|a, b| b.time.released.partial_cmp(&a.time.released).unwrap_or(std::cmp::Ordering::Equal));
+    let mut by_provider: IndexMap<String, IndexMap<String, usize>> = IndexMap::with_capacity(order.len());
+    for (pid, ids) in order {
+        let mut entries = IndexMap::with_capacity(ids.len());
+        for mid in ids {
+            if let Some(i) = index.get(&(pid.clone(), mid.clone())) {
+                entries.insert(mid, *i);
+            }
+        }
+        by_provider.insert(pid, entries);
+    }
     let mut enabled: Vec<usize> = (0..all.len()).filter(|i| all[*i].enabled).collect();
     // `preferFree`: when every available model is a free OpenCode model, the preferred ones lead.
     if enabled.iter().all(|i| all[*i].provider_id == "opencode" && is_free(&all[*i])) {
@@ -450,7 +464,11 @@ impl Catalog {
 
     /// Effective model (`Model.get`).
     pub fn model(&self, provider_id: &str, model_id: &str) -> Option<&ModelInfo> {
-        self.inner.by_provider.get(provider_id).and_then(|m| m.get(model_id))
+        self.inner
+            .by_provider
+            .get(provider_id)
+            .and_then(|m| m.get(model_id))
+            .map(|i| &self.inner.all[*i])
     }
 
     /// Every model of available providers, newest release first (`Model.all`).
@@ -460,7 +478,11 @@ impl Catalog {
 
     /// Models of one available provider in definition order.
     pub fn provider_models(&self, provider_id: &str) -> Vec<&ModelInfo> {
-        self.inner.by_provider.get(provider_id).map(|m| m.values().collect()).unwrap_or_default()
+        self.inner
+            .by_provider
+            .get(provider_id)
+            .map(|m| m.values().map(|i| &self.inner.all[*i]).collect())
+            .unwrap_or_default()
     }
 
     /// Enabled models, newest first, with the preferred free models first when only free OpenCode
